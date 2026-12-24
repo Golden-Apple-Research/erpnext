@@ -1,0 +1,59 @@
+name: Sync develop from upstream
+
+on:
+  schedule:
+    # Hourly at minute 17
+    - cron: "17 * * * *"
+  workflow_dispatch:
+
+concurrency:
+  group: sync-upstream-develop
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Fast-forward develop to frappe/erpnext:develop
+        env:
+          GH_TOKEN: ${{ github.token }}
+          UPSTREAM_REPO: frappe/erpnext
+          ORIGIN_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+
+          UPSTREAM_SHA=$(gh api "repos/$UPSTREAM_REPO/branches/develop" --jq .commit.sha)
+          ORIGIN_SHA=$(gh api "repos/$ORIGIN_REPO/branches/develop" --jq .commit.sha)
+
+          echo "origin/develop:   $ORIGIN_SHA"
+          echo "upstream/develop: $UPSTREAM_SHA"
+
+          if [ "$UPSTREAM_SHA" = "$ORIGIN_SHA" ]; then
+            echo "Already up to date."
+            exit 0
+          fi
+
+          # Compare within upstream so ORIGIN_SHA must belong to upstream history.
+          # status describes head (UPSTREAM_SHA) relative to base (ORIGIN_SHA).
+          if ! COMPARE=$(gh api "repos/$UPSTREAM_REPO/compare/$ORIGIN_SHA...$UPSTREAM_SHA" 2>/dev/null); then
+            echo "::error::origin/develop ($ORIGIN_SHA) is not part of $UPSTREAM_REPO history. Refusing to overwrite custom commits."
+            exit 1
+          fi
+
+          STATUS=$(jq -r .status <<<"$COMPARE")
+          BEHIND_BY=$(jq -r .behind_by <<<"$COMPARE")
+
+          if [ "$STATUS" != "ahead" ] || [ "$BEHIND_BY" != "0" ]; then
+            echo "::error::origin/develop has diverged from $UPSTREAM_REPO/develop (status=$STATUS, behind_by=$BEHIND_BY). Refusing non-fast-forward update."
+            exit 1
+          fi
+
+          gh api -X PATCH "repos/$ORIGIN_REPO/git/refs/heads/develop" \
+            -f sha="$UPSTREAM_SHA" \
+            -F force=false \
+            --jq '.object.sha'
+
+          echo "Updated origin/develop to $UPSTREAM_SHA"
