@@ -13,6 +13,7 @@ from erpnext.stock.doctype.purchase_receipt.services.billing_status import (
 	get_qty_in_source_uom,
 	is_rejected_qty_billed,
 	round_billed_amount,
+	set_order_factors,
 )
 
 
@@ -172,6 +173,9 @@ class OrderBillingAsOn:
 				child[self.links.order_link].as_("order_detail"),
 				child.amount,
 				child.qty,
+				child.uom,
+				child.conversion_factor,
+				child.rate,
 				parent.currency,
 				IfNull(parent.conversion_rate, 1).as_("conversion_rate"),
 			)
@@ -193,10 +197,12 @@ class OrderBillingAsOn:
 					self.invoice.name.as_("invoice_as_on_date"),
 				)
 			)
-		if self.doctype == "Purchase Receipt" and is_rejected_qty_billed():
-			return self.add_rejected_qty(query.select(child.rejected_qty, child.rate).run(as_dict=True))
+		if self.doctype != "Purchase Receipt":
+			return query.run(as_dict=True)
 
-		return query.run(as_dict=True)
+		rows = query.select(child.rejected_qty).run(as_dict=True)
+		set_order_factors(rows, "order_detail")
+		return self.add_rejected_qty(rows) if is_rejected_qty_billed() else rows
 
 	def add_rejected_qty(self, rows: list[frappe._dict]) -> list[frappe._dict]:
 		"""Billable rejected qty takes its share of the order billing too."""
@@ -235,13 +241,15 @@ class OrderBillingPool:
 		unbilled receipt smaller than the qty left, else first in, first out by amount."""
 		if not self.amount or billed >= flt(row.amount):
 			return 0
-		if not billed and self.qty > flt(row.qty):
-			share = self.amount * flt(row.qty) / self.qty
-			self.qty -= flt(row.qty)
+		qty = flt(row.qty) * row.order_uom_factor
+		if not billed and self.qty > qty:
+			share = self.amount * qty / self.qty
+			self.qty -= qty
 		else:
-			share = min(flt(row.amount) - billed, self.amount)
+			share = min((flt(row.amount) - billed) / row.rate_rounding_factor, self.amount)
 			self.qty *= 1 - share / self.amount
 		self.amount -= share
+		share *= row.rate_rounding_factor
 		return round_billed_amount(billed + share, row.currency) - billed
 
 
